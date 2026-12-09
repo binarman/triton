@@ -994,6 +994,126 @@ computeScaledCastScaleLayout(const LinearLayout &outputLayout, int64_t axis,
   return outputLayout.compose(scaleDivisor);
 }
 
+namespace {
+
+// Partial inverse of `computeScaledCastScaleLayout`: derives the output layout
+// whose quotient along `axis` by `elementsPerScale` is `scaleLayout`.
+//
+// Quotienting drops the low `log2(elementsPerScale)` bits of the scaled axis,
+// so it is not injective and admits no total inverse: an output layout that
+// spreads the positions *within* one scale block over lanes or warps quotients
+// to the same scale layout as one that keeps them in registers. We rebuild the
+// register-consecutive form, which is the one the conversions consume -- the
+// `elementsPerScale` outputs sharing a scale take the lowest register bases,
+// and every basis of `scaleLayout` keeps its position in the quotient and so
+// moves up by `elementsPerScale` along the scaled axis.
+//
+// A broadcast (all-zero) basis on lane, warp or block is the signature of an
+// output that spread a scale block over those dimensions instead; rebuilding
+// would wrongly pull the whole block into registers, so bail out. `scaleLayout`
+// must be canonical, i.e. one register per distinct scale.
+std::optional<LinearLayout>
+computeScaledCastOutputLayout(const LinearLayout &scaleLayout, int64_t axis,
+                              int64_t elementsPerScale) {
+  // Expanded scales already hold one scale per output element.
+  if (elementsPerScale == 1)
+    return scaleLayout;
+  if (elementsPerScale <= 0 || !llvm::isPowerOf2_64(elementsPerScale))
+    return std::nullopt;
+
+  auto *ctx = scaleLayout.getOutDimNames().begin()->getContext();
+  auto axisDim = StringAttr::get(ctx, llvm::formatv("dim{0}", axis).str());
+  auto kRegister = StringAttr::get(ctx, "register");
+  if (!scaleLayout.hasOutDim(axisDim) || !scaleLayout.hasInDim(kRegister))
+    return std::nullopt;
+
+  int32_t axisIdx = scaleLayout.getOutDimIndex(axisDim);
+  int32_t numOutDims = scaleLayout.getNumOutDims();
+
+  // Registers were already canonicalized by the caller; a broadcast anywhere
+  // else means the output distributed a scale block over that dimension and
+  // the expansion below would not reproduce it.
+  for (StringAttr inDim : scaleLayout.getInDimNames()) {
+    if (inDim == kRegister)
+      continue;
+    for (int32_t i = 0, e = scaleLayout.getInDimSizeLog2(inDim); i < e; ++i) {
+      if (llvm::all_of(scaleLayout.getBasis(inDim, i),
+                       [](int32_t v) { return v == 0; }))
+        return std::nullopt;
+    }
+  }
+
+  LinearLayout::BasesT bases;
+  for (StringAttr inDim : scaleLayout.getInDimNames()) {
+    std::vector<std::vector<int32_t>> inDimBases;
+    if (inDim == kRegister) {
+      // The outputs covered by one scale, laid out register-consecutively.
+      for (int64_t step = 1; step < elementsPerScale; step *= 2) {
+        std::vector<int32_t> basis(numOutDims, 0);
+        basis[axisIdx] = step;
+        inDimBases.push_back(std::move(basis));
+      }
+    }
+    for (int32_t i = 0, e = scaleLayout.getInDimSizeLog2(inDim); i < e; ++i) {
+      ArrayRef<int32_t> scaleBasis = scaleLayout.getBasis(inDim, i);
+      std::vector<int32_t> basis(scaleBasis.begin(), scaleBasis.end());
+      basis[axisIdx] *= elementsPerScale;
+      inDimBases.push_back(std::move(basis));
+    }
+    bases[inDim] = std::move(inDimBases);
+  }
+
+  SmallVector<std::pair<StringAttr, int32_t>> outDims;
+  for (StringAttr outDim : scaleLayout.getOutDimNames())
+    outDims.emplace_back(outDim, scaleLayout.getOutDimSize(outDim));
+  outDims[axisIdx].second *= elementsPerScale;
+
+  return LinearLayout::tryCreate(std::move(bases), outDims,
+                                 /*requireSurjective=*/true);
+}
+
+// Derives the encoding of a scaled upcast's output from the encoding of its
+// scale operand -- the inverse of `inferScaledUpcastScaleEncoding`.
+template <typename OpT>
+std::optional<Attribute> inferScaledUpcastOutputEncoding(OpT op,
+                                                         Attribute scaleEnc) {
+  auto scaleBlock = scaledUpcastScaleBlock(op);
+  if (!scaleBlock)
+    return std::nullopt;
+  // An expanded scale has one element per output element, so it already
+  // carries the output encoding.
+  if (*scaleBlock == 1)
+    return scaleEnc;
+  if (!scaleEnc || !isa<gpu::LayoutEncodingTrait>(scaleEnc))
+    return std::nullopt;
+
+  auto *ctx = scaleEnc.getContext();
+  auto scaleShape = op.getScale().getType().getShape();
+  auto kRegister = StringAttr::get(ctx, "register");
+  // Match the canonical form the scale layout is compared against: one
+  // register per distinct scale, with redundant broadcasts dropped.
+  auto scaleLL =
+      gpu::toLinearLayout(scaleShape, cast<gpu::LayoutEncodingTrait>(scaleEnc))
+          .removeZeroBasesAlongDim(kRegister);
+
+  auto outputLL =
+      computeScaledCastOutputLayout(scaleLL, op.getAxis(), *scaleBlock);
+  if (!outputLL)
+    return std::nullopt;
+
+  // Only propose an encoding the op will actually verify against. Expansion
+  // alone cannot know the conversion group size, so a scale block narrower
+  // than one group would straddle two scales; the round trip rejects it.
+  auto roundTrip = inferScaledUpcastScaleLayout(
+      *outputLL, scaleShape, op.getAxis(), scaledUpcastGroupSize(op));
+  if (failed(roundTrip) || *roundTrip != scaleLL)
+    return std::nullopt;
+
+  return gpu::LinearEncodingAttr::get(ctx, std::move(*outputLL));
+}
+
+} // namespace
+
 std::optional<LinearLayout>
 ScaledUpcastFp4Op::computeScaleLayout(const LinearLayout &outputLayout,
                                       int64_t axis, int64_t elementsPerScale) {
@@ -1375,9 +1495,11 @@ Attribute ScaledDowncastFp4Op::inferSrcEncoding(unsigned opIdx,
 
 Attribute ScaledUpcastFp8Op::inferDstEncoding(unsigned opIdx,
                                               Attribute srcEnc) {
+  // The upcast is elementwise in its input, so the output shares its encoding.
+  // The scale is either expanded, and shares it too, or compact, and the output
+  // expands it along the scaled axis.
   if (opIdx == 1)
-    assert(false &&
-           "Inference of dst from scale operatnd is not implemented yet");
+    return inferScaledUpcastOutputEncoding(*this, srcEnc).value_or(Attribute());
   return srcEnc;
 }
 
